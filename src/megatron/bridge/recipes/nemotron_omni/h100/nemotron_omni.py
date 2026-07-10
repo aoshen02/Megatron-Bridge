@@ -173,6 +173,29 @@ def _nemotron_omni_base() -> ConfigContainer:
     return cfg
 
 
+def _valor32k_energon_dataset(cfg: ConfigContainer):
+    """Build the shared declarative Valor32K Energon dataset configuration."""
+    from megatron.bridge.data.energon.nemotron_omni_task_encoder import NemotronOmniEnergonProvider
+
+    return NemotronOmniEnergonProvider(
+        path="",  # Must be set via CLI override: dataset.path=<path>
+        hf_processor_path=_DEFAULT_HF_PATH,
+        seq_length=4096,
+        micro_batch_size=cfg.train.micro_batch_size,
+        global_batch_size=cfg.train.global_batch_size,
+        num_workers=2,
+        max_audio_duration=10.0,
+        num_mel_bins=128,
+        visual_keys=("pixel_values",),
+        temporal_patch_size=2,
+        video_fps=1.0,
+        video_nframes=8,
+        use_temporal_video_embedder=True,
+        patch_dim=16,
+        enable_in_batch_packing=False,
+    )
+
+
 def nemotron_omni_valor32k_sft_4gpu_h100_bf16_config() -> ConfigContainer:
     """Return an Energon SFT config with temporal video embedder enabled.
 
@@ -183,11 +206,6 @@ def nemotron_omni_valor32k_sft_4gpu_h100_bf16_config() -> ConfigContainer:
 
     Uses ``nemotron_omni_step`` (pass ``--step_func nemotron_omni_step``).
     """
-    from transformers import AutoProcessor
-
-    from megatron.bridge.data.energon.energon_provider import EnergonProvider
-    from megatron.bridge.data.energon.nemotron_omni_task_encoder import NemotronOmniTaskEncoder
-
     cfg = _nemotron_omni_base()
 
     # Enable temporal video embedder on the model side
@@ -196,39 +214,13 @@ def nemotron_omni_valor32k_sft_4gpu_h100_bf16_config() -> ConfigContainer:
     cfg.model.separate_video_embedder = True
     cfg.model.temporal_ckpt_compat = True
 
-    processor = AutoProcessor.from_pretrained(_DEFAULT_HF_PATH, trust_remote_code=True)
-    task_encoder = NemotronOmniTaskEncoder(
-        processor=processor,
-        seq_length=4096,
-        max_audio_duration=10.0,
-        num_mel_bins=128,
-        visual_keys=("pixel_values",),
-        temporal_patch_size=2,
-        video_fps=1.0,
-        video_nframes=8,
-        use_temporal_video_embedder=True,
-        patch_dim=16,
-    )
-
-    cfg.dataset = EnergonProvider(
-        path="",  # Must be set via CLI override: dataset.path=<path>
-        seq_length=4096,
-        micro_batch_size=cfg.train.micro_batch_size,
-        global_batch_size=cfg.train.global_batch_size,
-        num_workers=2,
-        task_encoder=task_encoder,
-        enable_in_batch_packing=False,
-    )
+    cfg.dataset = _valor32k_energon_dataset(cfg)
 
     return cfg
 
 
 def nemotron_omni_valor32k_peft_4gpu_h100_bf16_config() -> ConfigContainer:
     """LoRA PEFT recipe on temporal-video Energon path (temporal_patch_dim=2)."""
-    from transformers import AutoProcessor
-
-    from megatron.bridge.data.energon.energon_provider import EnergonProvider
-    from megatron.bridge.data.energon.nemotron_omni_task_encoder import NemotronOmniTaskEncoder
     from megatron.bridge.peft.lora import LoRA
 
     cfg = _nemotron_omni_base()
@@ -259,29 +251,7 @@ def nemotron_omni_valor32k_peft_4gpu_h100_bf16_config() -> ConfigContainer:
     cfg.optimizer = opt_cfg
     cfg.scheduler = scheduler_cfg
 
-    processor = AutoProcessor.from_pretrained(_DEFAULT_HF_PATH, trust_remote_code=True)
-    task_encoder = NemotronOmniTaskEncoder(
-        processor=processor,
-        seq_length=4096,
-        max_audio_duration=10.0,
-        num_mel_bins=128,
-        visual_keys=("pixel_values",),
-        temporal_patch_size=2,
-        video_fps=1.0,
-        video_nframes=8,
-        use_temporal_video_embedder=True,
-        patch_dim=16,
-    )
-
-    cfg.dataset = EnergonProvider(
-        path="",
-        seq_length=4096,
-        micro_batch_size=cfg.train.micro_batch_size,
-        global_batch_size=cfg.train.global_batch_size,
-        num_workers=2,
-        task_encoder=task_encoder,
-        enable_in_batch_packing=False,
-    )
+    cfg.dataset = _valor32k_energon_dataset(cfg)
 
     return cfg
 

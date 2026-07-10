@@ -21,7 +21,10 @@ import torch
 
 from megatron.bridge.data.builders import DirectHFSFTDatasetConfig
 from megatron.bridge.data.energon.energon_provider import EnergonProvider
-from megatron.bridge.data.energon.nemotron_omni_task_encoder import NemotronOmniTaskEncoder
+from megatron.bridge.data.energon.nemotron_omni_task_encoder import (
+    NemotronOmniEnergonProvider,
+    NemotronOmniTaskEncoder,
+)
 from megatron.bridge.data.vlm_datasets.collate import COLLATE_FNS, nemotron_omni_collate_fn
 from megatron.bridge.training.config import ConfigContainer
 from tests.unit_tests.recipes.recipe_test_utils import patch_recipe_module_global
@@ -158,19 +161,23 @@ def test_cord_v2_peft_recipe_configures_lora_and_freezing(fake_processor):
     assert cfg.model.freeze_sound_projection is True
 
 
-def test_valor32k_sft_recipe_uses_temporal_omni_task_encoder(fake_processor):
+def test_valor32k_sft_recipe_uses_lazy_temporal_omni_provider(fake_processor):
     cfg = _build_config(_recipe_module.nemotron_omni_valor32k_sft_config, fake_processor)
 
     _assert_common_config(cfg)
+    assert isinstance(cfg.dataset, NemotronOmniEnergonProvider)
     assert isinstance(cfg.dataset, EnergonProvider)
     assert cfg.dataset.path == ""
     assert cfg.dataset.enable_in_batch_packing is False
-    assert isinstance(cfg.dataset.task_encoder, NemotronOmniTaskEncoder)
-    assert cfg.dataset.task_encoder.processor is fake_processor
-    assert cfg.dataset.task_encoder.max_audio_duration == 10.0
-    assert cfg.dataset.task_encoder.num_mel_bins == 128
-    assert cfg.dataset.task_encoder.use_temporal_video_embedder is True
-    assert cfg.dataset.task_encoder.patch_dim == 16
+    assert cfg.dataset.task_encoder is None
+    assert cfg.dataset.hf_processor_path == _TEST_HF_ID
+    task_encoder = cfg.dataset._build_task_encoder()
+    assert isinstance(task_encoder, NemotronOmniTaskEncoder)
+    assert task_encoder.processor is fake_processor
+    assert task_encoder.max_audio_duration == 10.0
+    assert task_encoder.num_mel_bins == 128
+    assert task_encoder.use_temporal_video_embedder is True
+    assert task_encoder.patch_dim == 16
     assert cfg.model.temporal_patch_dim == 2
     assert cfg.model.separate_video_embedder is True
     assert cfg.model.temporal_ckpt_compat is True
@@ -182,9 +189,9 @@ def test_valor32k_peft_recipe_configures_lora_and_freezing(fake_processor):
     cfg = _build_config(_recipe_module.nemotron_omni_valor32k_peft_config, fake_processor)
 
     _assert_common_config(cfg)
-    assert isinstance(cfg.dataset, EnergonProvider)
-    assert isinstance(cfg.dataset.task_encoder, NemotronOmniTaskEncoder)
-    assert cfg.dataset.task_encoder.use_temporal_video_embedder is True
+    assert isinstance(cfg.dataset, NemotronOmniEnergonProvider)
+    assert cfg.dataset.task_encoder is None
+    assert cfg.dataset.use_temporal_video_embedder is True
     assert cfg.peft is not None
     assert cfg.peft.target_modules == ["linear_qkv", "linear_proj", "in_proj", "out_proj"]
     assert cfg.peft.dim == 16
@@ -192,3 +199,48 @@ def test_valor32k_peft_recipe_configures_lora_and_freezing(fake_processor):
     assert cfg.checkpoint.load is None
     assert cfg.model.freeze_vision_projection is True
     assert cfg.model.freeze_sound_projection is True
+
+
+def test_valor32k_provider_follows_training_batch_size_overrides(fake_processor):
+    cfg = _build_config(_recipe_module.nemotron_omni_valor32k_sft_config, fake_processor)
+    cfg.train.micro_batch_size = 2
+    cfg.train.global_batch_size = 32
+
+    cfg._sync_dataset_training_batch_sizes()
+
+    assert cfg.dataset.micro_batch_size == 2
+    assert cfg.dataset.global_batch_size == 32
+
+
+def test_valor32k_provider_derives_shape_settings_from_model(fake_processor):
+    cfg = _build_config(_recipe_module.nemotron_omni_valor32k_sft_config, fake_processor)
+    cfg.model.seq_length = 2048
+    cfg.model.temporal_patch_dim = 4
+    cfg.model.separate_video_embedder = False
+    cfg.model.has_sound = True
+    cfg.model.sound_config = {"num_mel_bins": 96}
+    cfg.dataset.seq_length = 8192
+    cfg.dataset.temporal_patch_size = 1
+    cfg.dataset.use_temporal_video_embedder = True
+    cfg.dataset.patch_dim = 32
+    cfg.dataset.num_mel_bins = 64
+    # The provider sync runs at the beginning of public validation, before
+    # this deliberately invalid finite-epoch/provider combination is checked.
+    cfg.train.num_epochs = 1
+
+    with pytest.raises(ValueError, match="num_epochs is only supported"):
+        cfg.validate()
+
+    assert cfg.dataset.seq_length == 2048
+    assert cfg.dataset.temporal_patch_size == 4
+    assert cfg.dataset.use_temporal_video_embedder is True
+    assert cfg.dataset.patch_dim == 16
+    assert cfg.dataset.num_mel_bins == 96
+
+
+def test_valor32k_provider_rejects_invalid_temporal_patch_dim(fake_processor):
+    cfg = _build_config(_recipe_module.nemotron_omni_valor32k_sft_config, fake_processor)
+    cfg.model.temporal_patch_dim = 0
+
+    with pytest.raises(ValueError, match="temporal_patch_dim must be at least 1"):
+        cfg._sync_dataset_model_config()

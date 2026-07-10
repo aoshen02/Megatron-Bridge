@@ -43,6 +43,11 @@ class EnergonProvider(DatasetProvider):
     pad_to_multiple_of: int = 128
     in_batch_packing_pad_to_multiple_of: int = 1
 
+    def sync_training_batch_sizes(self, *, micro_batch_size: int, global_batch_size: int) -> None:
+        """Synchronize runtime dataloader batch sizes after training overrides are final."""
+        self.micro_batch_size = micro_batch_size
+        self.global_batch_size = global_batch_size
+
     def _sync_task_encoder_sequence_batching(self) -> None:
         if self.task_encoder is None:
             return
