@@ -16,6 +16,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 import torch
 
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
@@ -350,13 +351,16 @@ def test_stream_weights_megatron_to_hf_finalizes_exported_tensors_before_cpu(mon
         assert events.index(("finalize", label)) < events.index(("cpu", label))
 
 
-def test_stream_weights_megatron_to_hf_transforms_tied_aliases_independently(monkeypatch):
+@pytest.mark.parametrize("component_prefix", ["", "thinker."])
+def test_stream_weights_megatron_to_hf_transforms_tied_aliases_independently(monkeypatch, component_prefix):
     bridge = DummyBridge()
     source_tensor = torch.ones(2, 2, requires_grad=True)
+    embedding_name = f"{component_prefix}model.embed_tokens.weight"
+    lm_head_name = f"{component_prefix}lm_head.weight"
 
     class EmbeddingMapping:
         def megatron_to_hf(self, weight, module):
-            return {"model.embed_tokens.weight": weight}
+            return {embedding_name: weight}
 
     task = WeightConversionTask(
         param_name="embedding.word_embeddings.weight",
@@ -387,8 +391,8 @@ def test_stream_weights_megatron_to_hf_transforms_tied_aliases_independently(mon
         state=SimpleNamespace(
             source=SimpleNamespace(
                 get_all_keys=lambda: [
-                    "model.embed_tokens.weight",
-                    "lm_head.weight",
+                    embedding_name,
+                    lm_head_name,
                 ]
             )
         )
@@ -405,11 +409,11 @@ def test_stream_weights_megatron_to_hf_transforms_tied_aliases_independently(mon
         )
     )
 
-    assert transform_calls == ["model.embed_tokens.weight", "lm_head.weight"]
+    assert transform_calls == [embedding_name, lm_head_name]
     assert [weight.param_name for weight in weights] == [
-        "model.embed_tokens.weight.packed",
-        "model.embed_tokens.weight.scale",
-        "lm_head.weight.packed",
-        "lm_head.weight.scale",
+        f"{embedding_name}.packed",
+        f"{embedding_name}.scale",
+        f"{lm_head_name}.packed",
+        f"{lm_head_name}.scale",
     ]
     assert weights[0].weight.data_ptr() != weights[2].weight.data_ptr()

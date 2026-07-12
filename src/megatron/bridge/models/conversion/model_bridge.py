@@ -1389,28 +1389,31 @@ class MegatronModelBridge(
                     else:
                         hf_name = hf_name[:suffix_pos] + ".base_layer" + hf_name[suffix_pos:]
 
-                # Handle tied embeddings case
-                # TODO(yuya): fix this hard coded naming
-                if embeddings_are_tied and hf_name == "model.embed_tokens.weight":
+                # Handle tied embeddings, including weights nested under a component prefix.
+                embedding_suffix = "model.embed_tokens.weight"
+                lm_head_suffix = "lm_head.weight"
+                if embeddings_are_tied and hf_name.endswith(embedding_suffix):
+                    component_prefix = hf_name[: -len(embedding_suffix)]
+                    lm_head_name = f"{component_prefix}{lm_head_suffix}"
                     emit_lm_head = isinstance(hf_pretrained, PretrainedConfig)
                     if hasattr(hf_pretrained, "state") and hasattr(hf_pretrained.state, "source"):
                         expected_keys = hf_pretrained.state.source.get_all_keys()
-                        emit_lm_head = "lm_head.weight" in expected_keys
+                        emit_lm_head = lm_head_name in expected_keys
 
                     yield from HFWeightTuple(hf_name, tensor).iter_finalized(
                         export_hook=task.export_hook,
                         cpu=cpu,
                     )
                     if emit_lm_head:
-                        yield from HFWeightTuple("lm_head.weight", tensor).iter_finalized(
+                        yield from HFWeightTuple(lm_head_name, tensor).iter_finalized(
                             export_hook=task.export_hook,
                             cpu=cpu,
                             clone_identity_output=True,
                         )
-                elif embeddings_are_tied and hf_name == "lm_head.weight":
+                elif embeddings_are_tied and hf_name.endswith(lm_head_suffix):
                     # This should not happen when embeddings are tied - assert error
                     raise ValueError(
-                        "Encountered lm_head.weight when embeddings are tied. This indicates a mapping error."
+                        f"Encountered {hf_name} when embeddings are tied. This indicates a mapping error."
                     )
                 else:
                     # Regular case - yield the tensor normally
