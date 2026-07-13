@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -253,7 +253,8 @@ def main(
             bridge.save_megatron_model(megatron_model, megatron_save_path)
 
 
-if __name__ == "__main__":
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse command-line arguments for the multi-GPU round-trip example."""
     parser = argparse.ArgumentParser(
         description="Convert between HuggingFace and Megatron-LM model formats on multiple GPUs"
     )
@@ -286,7 +287,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--skip-save", action="store_true", help="Skip saving the model after comparison (verification only)"
     )
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def _run_cli(argv: list[str] | None = None) -> None:
+    """Run the multi-GPU round-trip example from parsed CLI arguments."""
+    args = _parse_args(argv)
     main(
         args.hf_model_id,
         args.output_dir,
@@ -297,8 +303,13 @@ if __name__ == "__main__":
         args.megatron_save_path,
         args.megatron_load_path,
         args.trust_remote_code,
+        strict=not args.not_strict,
         skip_save=args.skip_save,
     )
 
     if torch.distributed.is_initialized():
         torch.distributed.destroy_process_group()
+
+
+if __name__ == "__main__":
+    _run_cli()
