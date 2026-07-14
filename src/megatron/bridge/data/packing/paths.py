@@ -16,6 +16,7 @@
 
 import glob
 import logging
+import math
 import os
 import time
 from pathlib import Path
@@ -24,6 +25,11 @@ from megatron.core.msc_utils import MultiStorageClientFeature
 
 
 logger = logging.getLogger(__name__)
+
+
+def _is_local_filesystem_spec(spec: str) -> bool:
+    """Return whether a path spec can be refreshed through the local OS filesystem."""
+    return "://" not in spec
 
 
 def is_packed_parquet_file(path) -> bool:
@@ -228,6 +234,9 @@ def _refresh_directory_metadata(spec: str) -> None:
     ancestor forces the NFS client to issue GETATTR+READDIR to the server,
     collapsing the negative-cache window within one RPC round-trip.
     """
+    if not _is_local_filesystem_spec(spec):
+        return
+
     base = spec.split("*", 1)[0]
     directory = Path(base if os.path.isdir(base) else os.path.dirname(base))
     while True:
@@ -257,6 +266,9 @@ def resolve_packed_parquet_paths_with_retry(
     budget is 1+2+...+9 = 45 s, comfortably above the measured 29 s window.
     See NVIDIA-NeMo/Megatron-Bridge#4207.
 
+    URI-backed specs are resolved once because a local directory listing cannot
+    refresh metadata owned by an MSC backend.
+
     Args:
         spec: Path specification (file, glob pattern, or directory).
         max_attempts: Maximum number of resolution attempts (default 10).
@@ -266,9 +278,22 @@ def resolve_packed_parquet_paths_with_retry(
         Sorted list of resolved file paths.
 
     Raises:
-        ValueError: If no matching files are found after all attempts.
+        ValueError: If arguments are invalid or no matching files are found after all attempts.
     """
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1.")
+    if not math.isfinite(backoff_s) or backoff_s < 0:
+        raise ValueError("backoff_s must be finite and non-negative.")
+
     spec_str = str(spec)
+    if not _is_local_filesystem_spec(spec_str):
+        # The local listdir refresh cannot affect URI-backed MSC storage. Preserve
+        # the resolver's one-shot behavior for those backends.
+        resolved = _resolve_parquet_paths(spec_str)
+        if not resolved:
+            raise ValueError(f"No Parquet files found for URI spec: {spec_str}")
+        return resolved
+
     last_error: ValueError | None = None
     for attempt in range(1, max_attempts + 1):
         try:
@@ -278,18 +303,17 @@ def resolve_packed_parquet_paths_with_retry(
             last_error = exc
         if resolved:
             if attempt > 1:
-                logger.warning(
-                    "Packed Parquet spec %s resolved after %d attempt(s).", spec_str, attempt
-                )
+                logger.warning("Packed Parquet spec %s resolved after %d attempt(s).", spec_str, attempt)
             return resolved
         if attempt < max_attempts:
             logger.warning(
-                "Packed Parquet spec %s returned no files (attempt %d/%d); "
-                "refreshing NFS directory metadata ...",
-                spec_str, attempt, max_attempts,
+                "Packed Parquet spec %s returned no files (attempt %d/%d); refreshing NFS directory metadata ...",
+                spec_str,
+                attempt,
+                max_attempts,
             )
             _refresh_directory_metadata(spec_str)
             time.sleep(backoff_s * attempt)
     if last_error is not None:
         raise last_error
-    return []
+    raise ValueError(f"No Parquet files found for spec after {max_attempts} attempts: {spec_str}")

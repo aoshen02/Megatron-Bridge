@@ -432,14 +432,27 @@ def build_gpt_sft_split(
     pad_seq_to_mult: int | None = None,
     is_test: bool = False,
     dataset_kwargs: dict[str, Any] | None = None,
+    retry_packed_parquet: bool = False,
 ) -> Any | None:
-    """Build one GPT SFT split from a local JSONL or packed-data path."""
+    """Build one GPT SFT split from a local JSONL or packed-data path.
+
+    Set ``retry_packed_parquet`` only for packed artifacts expected to exist
+    after the distributed dataset-preparation barrier.
+    """
     path_str = str(path)
-    if is_packed_parquet_spec(path_str):
+    is_not_packing = packed_sequence_size <= 0
+    is_packed_parquet = is_packed_parquet_spec(path_str)
+    if retry_packed_parquet and not is_not_packing and not path_str.lower().endswith(".npy"):
+        # A directory-style packed spec may itself be hidden by stale NFS metadata,
+        # preventing the existence-based classifier above from recognizing it.
+        is_packed_parquet = True
+
+    if is_packed_parquet:
         try:
-            # Retry with directory-metadata refresh: on NFS filesystems a non-producer
-            # node can transiently see zero files right after rank 0 wrote them (#4207).
-            path_exists = bool(resolve_packed_parquet_paths_with_retry(path_str))
+            resolver = (
+                resolve_packed_parquet_paths_with_retry if retry_packed_parquet else resolve_packed_parquet_paths
+            )
+            path_exists = bool(resolver(path_str))
         except ValueError:
             path_exists = False
     elif MultiStorageClientFeature.is_enabled():
@@ -452,12 +465,11 @@ def build_gpt_sft_split(
         print_rank_0(f"Warning: Dataset path {path} does not exist")
         return None
 
-    is_not_packing = packed_sequence_size <= 0
     effective_metadata_path = None
     if not is_not_packing:
         if pad_cu_seqlens:
             effective_metadata_path = pack_metadata_path
-        elif not is_packed_parquet_spec(path_str):
+        elif not is_packed_parquet:
             effective_metadata_path = pack_metadata_path
 
     options = dict(dataset_kwargs or {})
@@ -499,7 +511,7 @@ def build_gpt_sft_split(
             **options,
         )
 
-    if is_packed_parquet_spec(path_str):
+    if is_packed_parquet:
         from megatron.bridge.data.packing.parquet import GPTSFTPackedParquetDataset
 
         return GPTSFTPackedParquetDataset(
@@ -750,6 +762,7 @@ class GPTSFTDatasetBuilder:
             pad_cu_seqlens=self._pad_cu_seqlens,
             pad_seq_to_mult=self._pad_seq_to_mult,
             dataset_kwargs={"max_num_samples": self.max_train_samples, **self.dataset_kwargs},
+            retry_packed_parquet=self.packed_sequence_size > 0,
         )
 
         if self.do_validation:
@@ -765,6 +778,7 @@ class GPTSFTDatasetBuilder:
                 pad_seq_to_mult=self._pad_seq_to_mult,
                 is_test=True,
                 dataset_kwargs=self.dataset_kwargs,
+                retry_packed_parquet=self.packed_sequence_size > 0,
             )
         else:
             valid_ds = None

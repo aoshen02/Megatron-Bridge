@@ -179,6 +179,123 @@ def test_packed_metadata_forwarding_depends_on_format_and_padding(
     assert captured["pad_seq_to_mult"] == 4
 
 
+def test_build_split_retries_stale_packed_directory_when_enabled(monkeypatch, tmp_path):
+    packed_path = tmp_path / "packed"
+    retry_calls = []
+
+    monkeypatch.setattr(builder_mod, "is_packed_parquet_spec", lambda _path: False)
+    monkeypatch.setattr(
+        builder_mod,
+        "resolve_packed_parquet_paths_with_retry",
+        lambda path: retry_calls.append(path) or [f"{path}/shard.idx.parquet"],
+    )
+    monkeypatch.setattr(
+        builder_mod,
+        "resolve_packed_parquet_paths",
+        lambda _path: pytest.fail("post-barrier packed paths must use the retry resolver"),
+    )
+
+    from megatron.bridge.data.packing import parquet as packed_module
+
+    monkeypatch.setattr(packed_module, "GPTSFTPackedParquetDataset", lambda **kwargs: kwargs)
+
+    result = build_gpt_sft_split(
+        packed_path,
+        tokenizer=object(),
+        seq_length=128,
+        memmap_workers=1,
+        seed=1234,
+        packed_sequence_size=128,
+        retry_packed_parquet=True,
+    )
+
+    assert retry_calls == [str(packed_path)]
+    assert result["file_path"] == str(packed_path)
+
+
+def test_build_split_keeps_direct_positive_length_jsonl_compatible(monkeypatch, tmp_path):
+    dataset_path = tmp_path / "training.jsonl"
+    dataset_path.touch()
+    monkeypatch.setattr(
+        builder_mod,
+        "resolve_packed_parquet_paths_with_retry",
+        lambda _path: pytest.fail("direct JSONL construction must not use packed-Parquet retry"),
+    )
+    monkeypatch.setattr(builder_mod, "GPTSFTDataset", lambda **kwargs: kwargs)
+
+    result = build_gpt_sft_split(
+        dataset_path,
+        tokenizer=object(),
+        seq_length=128,
+        memmap_workers=1,
+        seed=1234,
+        packed_sequence_size=128,
+    )
+
+    assert result["file_path"] == str(dataset_path)
+
+
+def test_build_split_keeps_missing_direct_parquet_check_one_shot(monkeypatch, tmp_path):
+    missing_path = tmp_path / "missing.idx.parquet"
+    resolve_calls = []
+
+    def _resolve(path):
+        resolve_calls.append(path)
+        raise ValueError("not found")
+
+    monkeypatch.setattr(builder_mod, "resolve_packed_parquet_paths", _resolve)
+    monkeypatch.setattr(
+        builder_mod,
+        "resolve_packed_parquet_paths_with_retry",
+        lambda _path: pytest.fail("direct calls must not incur post-barrier retries"),
+    )
+
+    result = build_gpt_sft_split(
+        missing_path,
+        tokenizer=object(),
+        seq_length=128,
+        memmap_workers=1,
+        seed=1234,
+        packed_sequence_size=128,
+    )
+
+    assert result is None
+    assert resolve_calls == [str(missing_path)]
+
+
+def test_build_split_exhausts_post_barrier_retry_for_missing_parquet(monkeypatch, tmp_path):
+    from megatron.bridge.data.packing import paths as paths_mod
+
+    missing_path = tmp_path / "missing.idx.parquet"
+    attempts = []
+    refreshes = []
+    sleeps = []
+
+    def _resolve(path):
+        attempts.append(path)
+        raise ValueError("not found")
+
+    monkeypatch.setattr(paths_mod, "_resolve_parquet_paths", _resolve)
+    monkeypatch.setattr(paths_mod, "_refresh_directory_metadata", refreshes.append)
+    monkeypatch.setattr(paths_mod.time, "sleep", sleeps.append)
+
+    result = build_gpt_sft_split(
+        missing_path,
+        tokenizer=object(),
+        seq_length=128,
+        memmap_workers=1,
+        seed=1234,
+        packed_sequence_size=128,
+        retry_packed_parquet=True,
+    )
+
+    assert result is None
+    assert attempts == [str(missing_path)] * 10
+    assert refreshes == [str(missing_path)] * 9
+    assert sleeps == [float(attempt) for attempt in range(1, 10)]
+    assert sum(sleeps) == 45.0
+
+
 def test_build_gpt_sft_split_routes_chat_options(monkeypatch, tmp_path):
     dataset_path = tmp_path / "training.jsonl"
     dataset_path.touch()
@@ -553,6 +670,34 @@ def test_builder_owns_runtime_materialization_and_shared_construction(monkeypatc
     assert len(dataset_calls) == 2
     assert dataset_calls[0][1]["dataset_kwargs"]["chat"] is True
     assert dataset_calls[0][1]["dataset_kwargs"]["chat_loss_mode"] == "assistant"
+    assert dataset_calls[0][1]["retry_packed_parquet"] is False
+
+
+def test_builder_enables_post_barrier_retry_for_packed_splits(monkeypatch, tmp_path):
+    specs = PackedSequenceSpecs(packed_sequence_size=128, tokenizer_model_name="test-tokenizer")
+    config = GPTSFTDatasetConfig(
+        seq_length=128,
+        dataset_root=tmp_path,
+        enable_offline_packing=True,
+        offline_packing_specs=specs,
+        do_validation=False,
+        do_test=False,
+    )
+    dataset_calls = []
+
+    def _build(path, **kwargs):
+        dataset_calls.append((path, kwargs))
+        return str(path)
+
+    monkeypatch.setattr(builder_mod, "build_gpt_sft_split", _build)
+
+    tokenizer = SimpleNamespace(_tokenizer=object())
+    train, validation, test = GPTSFTDatasetBuilder(config=config, tokenizer=tokenizer)._build_datasets()
+
+    assert train.endswith("training_128.idx.parquet")
+    assert validation is None
+    assert test is None
+    assert dataset_calls[0][1]["retry_packed_parquet"] is True
 
 
 def test_hf_rewrite_regenerates_existing_builder_managed_packed_data(monkeypatch, tmp_path):
