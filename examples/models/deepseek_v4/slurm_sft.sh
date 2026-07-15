@@ -36,7 +36,7 @@
 #
 # DSv4 sparse attention (CSA/DSA indexer) rejects packed sequences
 # (csa.py asserts packed_seq_params is None), so SFT runs unpacked (SBHD).
-# Do not enable --packed_sequence.
+# Do not enable packed sequences.
 # ==============================================================================
 
 #SBATCH --job-name=dsv4-sft
@@ -216,7 +216,8 @@ else
         set -euo pipefail
         export CUDA_DEVICE_MAX_CONNECTIONS=1
         cd /opt/Megatron-Bridge
-        $TORCHRUN examples/conversion/convert_checkpoints_multi_gpu.py import \
+        $TORCHRUN scripts/conversion/run_conversion.py import \
+            --device gpu \
             --hf-model '$HF_MODEL_ID' \
             --megatron-path '$MEGATRON_DIR' \
             --tp $TP --pp $PP --ep $EP \
