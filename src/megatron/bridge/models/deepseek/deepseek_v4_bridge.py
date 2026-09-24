@@ -1026,9 +1026,11 @@ class DeepSeekV4Bridge(MegatronModelBridge):
                     # Scale storage dtype does not specify its quantization format.
                     scale_templates[scale_key] = scale.to(torch.float8_e8m0fnu)
 
+        # Requantization only reads templates; do not materialize a lazy HF state dict.
+        templates = ChainMap(scale_templates, hf_state_dict) if scale_templates else hf_state_dict  # type: ignore[arg-type]
         result = quantization_utils.requantize_hf_weight_scale_pairs(
             converted_weights_dict,
-            ChainMap(scale_templates, hf_state_dict) if scale_templates else hf_state_dict,
+            templates,
             use_mxfp4=_dsv4_use_mxfp4_export,
         )
         for scale_key in scale_templates:
