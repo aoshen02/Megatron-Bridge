@@ -668,6 +668,44 @@ class TestDeepSeekV4HardwareDefaults:
 
 
 class TestDeepSeekV4ExportWeightDtype:
+    @pytest.mark.parametrize("family", ["attn.wkv", "ffn.experts.0.w1", "ffn.shared_experts.w1"])
+    def test_updated_fp8_weights_recompute_power_of_two_scales(self, family):
+        bridge = DeepSeekV4Bridge()
+        bridge.hf_config = SimpleNamespace(quantization_config={"scale_fmt": "ue8m0"})
+        name, scale_name = f"layers.0.{family}.weight", f"layers.0.{family}.scale"
+        weight = torch.linspace(-3, 3, 128 * 128).reshape(128, 128).bfloat16()
+        source_scale = torch.ones(1, 1)
+        result = bridge.maybe_modify_converted_hf_weight(_dummy_task(), {name: weight}, {scale_name: source_scale})
+        expected, scale = quantization_utils.quantize_fp8_e4m3fn_like_scale(
+            weight, source_scale.to(torch.float8_e8m0fnu)
+        )
+        assert torch.equal(result[name].view(torch.uint8), expected.view(torch.uint8))
+        assert torch.equal(result[scale_name], scale.float())
+        assert not torch.equal(result[scale_name], source_scale)
+
+    @pytest.mark.parametrize("scale_fmt", [None, "ue8m0"])
+    def test_fp32_scale_storage_preserves_declared_quantization_format(self, scale_fmt):
+        """An unchanged UE8M0 checkpoint must survive BF16 import/export exactly."""
+        bridge = DeepSeekV4Bridge()
+        bridge.hf_config = SimpleNamespace(quantization_config={"scale_fmt": scale_fmt})
+        name = "layers.0.attn.wkv.weight"
+        scale_name = "layers.0.attn.wkv.scale"
+        source = torch.tensor([104.0, 208.0, 416.0, -104.0]).repeat(4096).reshape(128, 128)
+        source = source.to(torch.float8_e4m3fn)
+        scale = torch.tensor([[2.0**-8]], dtype=torch.float32)
+        weight = quantization_utils.dequantize_fp8_e4m3fn_with_scale(source, scale)
+        result = bridge.maybe_modify_converted_hf_weight(
+            _dummy_task(), {name: weight}, {name: source, scale_name: scale}
+        )
+        assert result[scale_name].dtype == scale.dtype
+        if scale_fmt == "ue8m0":
+            assert torch.equal(result[name].view(torch.uint8), source.view(torch.uint8))
+            assert torch.equal(result[scale_name], scale)
+        else:
+            expected, expected_scale = quantization_utils.quantize_fp8_e4m3fn_like_scale(weight, scale)
+            assert torch.equal(result[name].view(torch.uint8), expected.view(torch.uint8))
+            assert torch.equal(result[scale_name], expected_scale)
+
     def test_weight_dtype_set_skips_requantization(self, monkeypatch):
         from dataclasses import replace
         from unittest.mock import MagicMock

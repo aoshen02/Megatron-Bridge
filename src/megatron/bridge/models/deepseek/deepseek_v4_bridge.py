@@ -62,6 +62,7 @@ Megatron-Core prerequisites:
 """
 
 import inspect
+from collections import ChainMap
 from typing import Dict, Mapping
 
 import torch
@@ -1013,8 +1014,23 @@ class DeepSeekV4Bridge(MegatronModelBridge):
         if task.weight_dtype is not None:
             return converted_weights_dict
 
-        return quantization_utils.requantize_hf_weight_scale_pairs(
+        scale_templates = {}
+        quant_config = getattr(self.hf_config, "quantization_config", None) or {}
+        if quant_config.get("scale_fmt") == "ue8m0":
+            for name, weight in converted_weights_dict.items():
+                scale_key = name.removesuffix(".weight") + ".scale"
+                if not name.endswith(".weight") or scale_key not in hf_state_dict:
+                    continue
+                scale = hf_state_dict[scale_key]
+                if not _dsv4_use_mxfp4_export(name, weight, scale):
+                    # Scale storage dtype does not specify its quantization format.
+                    scale_templates[scale_key] = scale.to(torch.float8_e8m0fnu)
+
+        result = quantization_utils.requantize_hf_weight_scale_pairs(
             converted_weights_dict,
-            hf_state_dict,
+            ChainMap(scale_templates, hf_state_dict) if scale_templates else hf_state_dict,
             use_mxfp4=_dsv4_use_mxfp4_export,
         )
+        for scale_key in scale_templates:
+            result[scale_key] = result[scale_key].to(hf_state_dict[scale_key].dtype)
+        return result
